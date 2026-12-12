@@ -78,6 +78,7 @@ const (
 // Reconciler are list of services required by cluster actuator, easy to create a fake
 type Reconciler struct {
 	scope                     *actuators.MachineScope
+	vm                        *armcompute.VirtualMachine
 	availabilityZonesSvc      azure.Service
 	interfaceLoadBalancersSvc azure.Service
 	networkInterfacesSvc      azure.Service
@@ -155,17 +156,20 @@ func (s *Reconciler) CreateMachine(ctx context.Context) error {
 
 // Update updates machine if and only if machine exists, handled by cluster-api
 func (s *Reconciler) Update(ctx context.Context) error {
-	vmSpec := &virtualmachines.Spec{
-		Name: s.scope.Machine.Name,
-	}
-	vmInterface, err := s.virtualMachinesSvc.Get(ctx, vmSpec)
-	if err != nil {
-		return fmt.Errorf("failed to get vm: %+v", err)
-	}
+	vm := s.vm
+	if vm == nil {
+		vmSpec := &virtualmachines.Spec{
+			Name: s.scope.Machine.Name,
+		}
+		vmInterface, err := s.virtualMachinesSvc.Get(ctx, vmSpec)
+		if err != nil {
+			return fmt.Errorf("failed to get vm: %w", err)
+		}
 
-	vm, err := castToVirtualMachine(vmInterface)
-	if err != nil {
-		return fmt.Errorf("casting virtual machine in update: %w", err)
+		vm, err = castToVirtualMachine(vmInterface)
+		if err != nil {
+			return fmt.Errorf("casting virtual machine in update: %w", err)
+		}
 	}
 
 	// TODO: Uncomment after implementing tagging.
@@ -498,6 +502,7 @@ func (s *Reconciler) Exists(ctx context.Context) (bool, error) {
 	}
 
 	klog.Infof("Provisioning state is '%s' for machine %s", *vm.Properties.ProvisioningState, s.scope.Machine.GetName())
+	s.vm = vm
 	return true, nil
 }
 

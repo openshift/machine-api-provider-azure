@@ -19,6 +19,9 @@ package azure
 import (
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	azureerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/go-autorest/autorest"
@@ -41,4 +44,53 @@ func InvalidCredentials(err error) bool {
 
 	azErr := azureerrors.IsResponseError(err)
 	return azErr != nil && azErr.StatusCode == http.StatusUnauthorized
+}
+
+// IsTooManyRequests parses the error to check if it is an HTTP 429 throttling error.
+func IsTooManyRequests(err error) bool {
+	detailedError := autorest.DetailedError{}
+	if errors.As(err, &detailedError) && detailedError.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+
+	azErr := azureerrors.IsResponseError(err)
+	return azErr != nil && azErr.StatusCode == http.StatusTooManyRequests
+}
+
+// RetryAfter extracts a positive Retry-After duration from an Azure HTTP response error.
+// It supports both integer-seconds and HTTP-date formats per RFC 9110.
+func RetryAfter(err error) (time.Duration, bool) {
+	detailedError := autorest.DetailedError{}
+	if errors.As(err, &detailedError) && detailedError.Response != nil {
+		return parseRetryAfter(detailedError.Response.Header.Get("Retry-After"))
+	}
+
+	azErr := azureerrors.IsResponseError(err)
+	if azErr != nil && azErr.RawResponse != nil {
+		return parseRetryAfter(azErr.RawResponse.Header.Get("Retry-After"))
+	}
+
+	return 0, false
+}
+
+func parseRetryAfter(header string) (time.Duration, bool) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0, false
+	}
+
+	if seconds, err := strconv.Atoi(header); err == nil {
+		if seconds > 0 {
+			return time.Duration(seconds) * time.Second, true
+		}
+		return 0, false
+	}
+
+	if retryAt, err := http.ParseTime(header); err == nil {
+		if d := time.Until(retryAt); d > 0 {
+			return d, true
+		}
+	}
+
+	return 0, false
 }
