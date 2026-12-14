@@ -22,7 +22,7 @@ require (
 	github.com/onsi/gomega v1.43.0
 	github.com/openshift/api v0.0.0-20261002115817-f8795cdde518
 	github.com/openshift/library-go v0.0.0-20261001144932-192662696fc7
-	github.com/openshift/machine-api-operator v0.2.1-0.20260924000945-56ace7600d0f
+	github.com/openshift/machine-api-operator v0.2.1-0.20261214143021-2654d4a54549
 	github.com/pkg/errors v0.9.1
 	github.com/spf13/cobra v1.10.2
 	go.uber.org/mock v0.4.0
