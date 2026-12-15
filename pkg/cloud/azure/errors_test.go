@@ -119,6 +119,17 @@ func TestRetryAfter(t *testing.T) {
 			expectExact: 10 * time.Second,
 		},
 		{
+			name: "azcore error with overflowing integer Retry-After",
+			err: &azcore.ResponseError{
+				StatusCode: http.StatusTooManyRequests,
+				RawResponse: &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": []string{"9223372037"}},
+				},
+			},
+			expectOK: false,
+		},
+		{
 			name: "wrapped azcore error with integer Retry-After",
 			err: fmt.Errorf("failed to get vm: %w", &azcore.ResponseError{
 				StatusCode: http.StatusTooManyRequests,

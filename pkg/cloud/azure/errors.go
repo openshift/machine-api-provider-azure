@@ -18,6 +18,7 @@ package azure
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -73,6 +74,8 @@ func RetryAfter(err error) (time.Duration, bool) {
 	return 0, false
 }
 
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
+
 func parseRetryAfter(header string) (time.Duration, bool) {
 	header = strings.TrimSpace(header)
 	if header == "" {
@@ -80,7 +83,7 @@ func parseRetryAfter(header string) (time.Duration, bool) {
 	}
 
 	if seconds, err := strconv.Atoi(header); err == nil {
-		if seconds > 0 {
+		if seconds > 0 && int64(seconds) <= maxRetryAfterSeconds {
 			return time.Duration(seconds) * time.Second, true
 		}
 		return 0, false

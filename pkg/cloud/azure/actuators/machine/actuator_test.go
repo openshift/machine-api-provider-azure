@@ -1106,11 +1106,12 @@ func TestActuatorThrottling(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name            string
-		azureErr        error
-		operation       func(a *Actuator, m *machinev1.Machine, vmSvc, networkSvc, azSvc *mock_azure.MockService, azureErr error) error
-		expectRequeue   bool
-		expectRequeueIn time.Duration
+		name                string
+		azureErr            error
+		operation           func(a *Actuator, m *machinev1.Machine, vmSvc, networkSvc, azSvc *mock_azure.MockService, azureErr error) error
+		expectRequeue       bool
+		expectRequeueIn     time.Duration
+		expectStatusWritten *bool
 	}{
 		{
 			name:     "Exists 429 with Retry-After honors header duration",
@@ -1163,8 +1164,23 @@ func TestActuatorThrottling(t *testing.T) {
 				vmSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(azureErr).Times(1)
 				return a.Create(context.TODO(), m)
 			},
-			expectRequeue:   true,
-			expectRequeueIn: 15 * time.Second,
+			expectRequeue:       true,
+			expectRequeueIn:     15 * time.Second,
+			expectStatusWritten: ptr.To(false),
+		},
+		{
+			name:     "Create post-create Update 404 requeues instead of terminal failure",
+			azureErr: makeResponseErr(http.StatusNotFound, ""),
+			operation: func(a *Actuator, m *machinev1.Machine, vmSvc, networkSvc, azSvc *mock_azure.MockService, azureErr error) error {
+				networkSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				azSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return([]string{"testzone"}, nil).Times(1)
+				vmSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, azureErr).Times(1)
+				return a.Create(context.TODO(), m)
+			},
+			expectRequeue:       true,
+			expectRequeueIn:     defaultRequeueAfter,
+			expectStatusWritten: ptr.To(true),
 		},
 	}
 
@@ -1175,8 +1191,11 @@ func TestActuatorThrottling(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			cs := controllerfake.NewClientBuilder().WithObjects(
-				StubAzureCredentialsSecret(), StubAzureUserDataSecret(), infra).Build()
+			cs := controllerfake.NewClientBuilder().
+				WithScheme(scheme.Scheme).
+				WithObjects(StubAzureCredentialsSecret(), StubAzureUserDataSecret(), infra, machine).
+				WithStatusSubresource(&machinev1.Machine{}).
+				Build()
 
 			mockCtrl := gomock.NewController(t)
 			networkSvc := mock_azure.NewMockService(mockCtrl)
@@ -1209,6 +1228,16 @@ func TestActuatorThrottling(t *testing.T) {
 			}
 			if tc.expectRequeue && requeueErr.RequeueAfter != tc.expectRequeueIn {
 				t.Errorf("RequeueAfter = %v, want %v", requeueErr.RequeueAfter, tc.expectRequeueIn)
+			}
+			if tc.expectStatusWritten != nil {
+				updated := &machinev1.Machine{}
+				if err := cs.Get(t.Context(), controllerclient.ObjectKeyFromObject(machine), updated); err != nil {
+					t.Fatalf("failed to get updated machine: %v", err)
+				}
+				statusWritten := updated.Status.ProviderStatus != nil
+				if statusWritten != *tc.expectStatusWritten {
+					t.Errorf("ProviderStatus written = %v, want %v", statusWritten, *tc.expectStatusWritten)
+				}
 			}
 		})
 	}

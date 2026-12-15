@@ -108,12 +108,17 @@ func NewReconciler(scope *actuators.MachineScope) *Reconciler {
 // Create creates machine if and only if machine exists, handled by cluster-api
 func (s *Reconciler) Create(ctx context.Context) error {
 	if err := s.CreateMachine(ctx); err != nil {
-		s.scope.MachineStatus.Conditions = setCondition(s.scope.MachineStatus.Conditions, metav1.Condition{
-			Type:    string(machinev1.MachineCreated),
-			Status:  metav1.ConditionFalse,
-			Reason:  machineCreationFailedReason,
-			Message: err.Error(),
-		})
+		// Skip writing MachineCreated=False on HTTP 429: patching Machine status
+		// triggers an immediate reconcile through the Machine watch and bypasses
+		// the Retry-After requeue delay.
+		if !azure.IsTooManyRequests(err) {
+			s.scope.MachineStatus.Conditions = setCondition(s.scope.MachineStatus.Conditions, metav1.Condition{
+				Type:    string(machinev1.MachineCreated),
+				Status:  metav1.ConditionFalse,
+				Reason:  machineCreationFailedReason,
+				Message: err.Error(),
+			})
+		}
 		return err
 	}
 	return nil
@@ -163,7 +168,12 @@ func (s *Reconciler) Update(ctx context.Context) error {
 		}
 		vmInterface, err := s.virtualMachinesSvc.Get(ctx, vmSpec)
 		if err != nil {
-			return fmt.Errorf("failed to get vm: %w", err)
+			if azure.IsTooManyRequests(err) {
+				return fmt.Errorf("failed to get vm: %w", err)
+			}
+			// Keep non-429 errors (such as a transient 404 right after VM creation)
+			// unwrapped so Create does not classify them as terminal 4xx errors.
+			return fmt.Errorf("failed to get vm: %+v", err)
 		}
 
 		vm, err = castToVirtualMachine(vmInterface)
