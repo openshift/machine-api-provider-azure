@@ -336,7 +336,7 @@ github.com/onsi/gomega/matchers/support/goraph/edge
 github.com/onsi/gomega/matchers/support/goraph/node
 github.com/onsi/gomega/matchers/support/goraph/util
 github.com/onsi/gomega/types
-# github.com/openshift/api v0.0.0-20261002115817-f8795cdde518
+# github.com/openshift/api v0.0.0-20261002115817-f8795cdde518 => github.com/redhat-chai-bot/api v0.0.0-20261216151302-ec84092daac9
 ## explicit; go 1.26.0
 github.com/openshift/api/config/v1
 github.com/openshift/api/config/v1/zz_generated.crd-manifests
@@ -1310,3 +1310,4 @@ sigs.k8s.io/structured-merge-diff/v6/value
 ## explicit; go 1.22
 sigs.k8s.io/yaml
 sigs.k8s.io/yaml/kyaml
+# github.com/openshift/api => github.com/redhat-chai-bot/api v0.0.0-20261216151302-ec84092daac9

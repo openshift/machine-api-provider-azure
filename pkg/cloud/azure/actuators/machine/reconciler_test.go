@@ -824,6 +824,102 @@ func TestMachineUpdateWithProvisionsngFailedNic(t *testing.T) {
 	}
 }
 
+// TestNetworkInterfaceIPForwarding tests that only ipForwarding AllowAllAddresses requests IP forwarding on the network interface,
+// both when the network interface is created and when a network interface in a failed provisioning state is
+// updated, and that a healthy network interface is not updated whatever the value is.
+func TestNetworkInterfaceIPForwarding(t *testing.T) {
+	testCases := []struct {
+		name                 string
+		ipForwarding         *machinev1.AzureIPForwarding
+		expectedIPForwarding bool
+	}{
+		{
+			name:                 "with ipForwarding AllowAllAddresses",
+			ipForwarding:         ptr.To(machinev1.AzureIPForwardingAllowAllAddresses),
+			expectedIPForwarding: true,
+		},
+		{
+			name:         "with ipForwarding InterfaceAddressesOnly",
+			ipForwarding: ptr.To(machinev1.AzureIPForwardingInterfaceAddressesOnly),
+		},
+		{
+			name: "with ipForwarding omitted",
+		},
+		{
+			name:         "with the obsolete ipForwarding value Enabled",
+			ipForwarding: ptr.To(machinev1.AzureIPForwarding("Enabled")),
+		},
+		{
+			name:         "with the obsolete ipForwarding value Disabled",
+			ipForwarding: ptr.To(machinev1.AzureIPForwarding("Disabled")),
+		},
+		{
+			name:         "with an unsupported ipForwarding value",
+			ipForwarding: ptr.To(machinev1.AzureIPForwarding("Foo")),
+		},
+	}
+
+	nicWithProvisioningState := func(state network.ProvisioningState) interface{} {
+		return struct {
+			InterfacePropertiesFormat network.InterfacePropertiesFormat
+		}{
+			InterfacePropertiesFormat: network.InterfacePropertiesFormat{
+				ProvisioningState: state,
+			},
+		}
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			newReconciler := func(t *testing.T) (*Reconciler, *mock_azure.MockService, *networkinterfaces.Spec) {
+				scope := newFakeMachineScope(t, "worker", string(configv1.AzurePublicCloud))
+				scope.MachineConfig.IPForwarding = tc.ipForwarding
+
+				r := newFakeReconcilerWithScope(t, scope)
+				networkSvc := mock_azure.NewMockService(gomock.NewController(t))
+				r.networkInterfacesSvc = networkSvc
+
+				expectedSpec := &networkinterfaces.Spec{
+					Name:         azure.GenerateNetworkInterfaceName(scope.Machine.Name),
+					SubnetName:   scope.MachineConfig.Subnet,
+					VnetName:     scope.MachineConfig.Vnet,
+					IPForwarding: tc.expectedIPForwarding,
+				}
+				return r, networkSvc, expectedSpec
+			}
+
+			t.Run("when the network interface is created", func(t *testing.T) {
+				g := NewWithT(t)
+				r, networkSvc, expectedSpec := newReconciler(t)
+
+				networkSvc.EXPECT().CreateOrUpdate(gomock.Any(), expectedSpec).Return(nil).Times(1)
+
+				g.Expect(r.createOrUpdateNetworkInterface(context.TODO())).To(Succeed())
+			})
+
+			t.Run("when a network interface in a failed provisioning state is updated", func(t *testing.T) {
+				g := NewWithT(t)
+				r, networkSvc, expectedSpec := newReconciler(t)
+
+				networkSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nicWithProvisioningState(network.ProvisioningStateFailed), nil).Times(1)
+				networkSvc.EXPECT().CreateOrUpdate(gomock.Any(), expectedSpec).Return(nil).Times(1)
+
+				g.Expect(r.Update(context.TODO())).To(Succeed())
+			})
+
+			t.Run("does not update a healthy network interface", func(t *testing.T) {
+				g := NewWithT(t)
+				r, networkSvc, _ := newReconciler(t)
+
+				networkSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nicWithProvisioningState(network.ProvisioningStateSucceeded), nil).Times(1)
+				networkSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Times(0)
+
+				g.Expect(r.Update(context.TODO())).To(Succeed())
+			})
+		})
+	}
+}
+
 // TestStackHubDataDiskDeletion tests that data disks with DeletionPolicy=Delete are manually deleted on Azure Stack Hub
 func TestStackHubDataDiskDeletion(t *testing.T) {
 	testCases := []struct {

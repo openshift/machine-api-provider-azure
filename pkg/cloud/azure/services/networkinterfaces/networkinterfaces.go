@@ -53,6 +53,9 @@ type Spec struct {
 	SecurityGroupName             string
 	ApplicationSecurityGroupNames []string
 	AcceleratedNetworking         bool
+	// IPForwarding requests IP forwarding on the network interface. When false, the
+	// property is not sent and the Azure default, IP forwarding disabled, applies.
+	IPForwarding bool
 }
 
 // Get provides information about a network interface.
@@ -131,6 +134,12 @@ func (s *Service) CreateOrUpdate(ctx context.Context, spec azure.Spec) error {
 		}
 		klog.V(4).Infof("setting EnableAcceleratedNetworking to %v", s.Scope.MachineConfig.AcceleratedNetworking)
 		nicProp.EnableAcceleratedNetworking = to.BoolPtr(s.Scope.MachineConfig.AcceleratedNetworking)
+	}
+
+	// Only send enableIPForwarding when it is requested, so that the request is unchanged otherwise.
+	if nicSpec.IPForwarding {
+		klog.V(4).Infof("setting EnableIPForwarding to true on network interface %s", nicSpec.Name)
+		nicProp.EnableIPForwarding = to.BoolPtr(true)
 	}
 	nicConfig := &network.InterfaceIPConfigurationPropertiesFormat{}
 	nicConfigV6 := &network.InterfaceIPConfigurationPropertiesFormat{}
