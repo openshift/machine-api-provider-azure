@@ -743,3 +743,54 @@ func TestGetOCPTagList(t *testing.T) {
 		})
 	}
 }
+
+func TestMachineConfigFromProviderSpecIPForwarding(t *testing.T) {
+	testCases := []struct {
+		name                 string
+		providerSpec         string
+		expectedIPForwarding *machinev1.AzureIPForwardingPolicy
+	}{
+		{
+			name:                 "with ipForwarding Enabled",
+			providerSpec:         "vmSize: Standard_D4s_v3\nipForwarding: Enabled\n",
+			expectedIPForwarding: ptr.To(machinev1.AzureIPForwardingPolicyEnabled),
+		},
+		{
+			name:                 "with ipForwarding Disabled",
+			providerSpec:         "vmSize: Standard_D4s_v3\nipForwarding: Disabled\n",
+			expectedIPForwarding: ptr.To(machinev1.AzureIPForwardingPolicyDisabled),
+		},
+		{
+			name:         "with ipForwarding omitted",
+			providerSpec: "vmSize: Standard_D4s_v3\n",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := MachineConfigFromProviderSpec(machinev1.ProviderSpec{
+				Value: &runtime.RawExtension{Raw: []byte(tc.providerSpec)},
+			})
+			if err != nil {
+				t.Fatalf("Unexpected error decoding the providerSpec: %v", err)
+			}
+			if !reflect.DeepEqual(config.IPForwarding, tc.expectedIPForwarding) {
+				t.Errorf("Expected ipForwarding %v, got %v", ptr.Deref(tc.expectedIPForwarding, "<nil>"), ptr.Deref(config.IPForwarding, "<nil>"))
+			}
+		})
+	}
+
+	t.Run("a deep copy does not share ipForwarding", func(t *testing.T) {
+		original := &machinev1.AzureMachineProviderSpec{IPForwarding: ptr.To(machinev1.AzureIPForwardingPolicyEnabled)}
+
+		deepCopy := original.DeepCopy()
+		if deepCopy.IPForwarding == original.IPForwarding {
+			t.Fatal("Expected the deep copy to have its own ipForwarding pointer")
+		}
+
+		*deepCopy.IPForwarding = machinev1.AzureIPForwardingPolicyDisabled
+		if *original.IPForwarding != machinev1.AzureIPForwardingPolicyEnabled {
+			t.Errorf("Expected the original ipForwarding to stay %s, got %s", machinev1.AzureIPForwardingPolicyEnabled, *original.IPForwarding)
+		}
+	})
+}
