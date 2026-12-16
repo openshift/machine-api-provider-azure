@@ -748,17 +748,17 @@ func TestMachineConfigFromProviderSpecIPForwarding(t *testing.T) {
 	testCases := []struct {
 		name                 string
 		providerSpec         string
-		expectedIPForwarding *machinev1.AzureIPForwardingPolicy
+		expectedIPForwarding *machinev1.AzureIPForwarding
 	}{
 		{
-			name:                 "with ipForwarding Enabled",
-			providerSpec:         "vmSize: Standard_D4s_v3\nipForwarding: Enabled\n",
-			expectedIPForwarding: ptr.To(machinev1.AzureIPForwardingPolicyEnabled),
+			name:                 "with ipForwarding AllowAllAddresses",
+			providerSpec:         "vmSize: Standard_D4s_v3\nipForwarding: AllowAllAddresses\n",
+			expectedIPForwarding: ptr.To(machinev1.AzureIPForwardingAllowAllAddresses),
 		},
 		{
-			name:                 "with ipForwarding Disabled",
-			providerSpec:         "vmSize: Standard_D4s_v3\nipForwarding: Disabled\n",
-			expectedIPForwarding: ptr.To(machinev1.AzureIPForwardingPolicyDisabled),
+			name:                 "with ipForwarding InterfaceAddressesOnly",
+			providerSpec:         "vmSize: Standard_D4s_v3\nipForwarding: InterfaceAddressesOnly\n",
+			expectedIPForwarding: ptr.To(machinev1.AzureIPForwardingInterfaceAddressesOnly),
 		},
 		{
 			name:         "with ipForwarding omitted",
@@ -781,16 +781,16 @@ func TestMachineConfigFromProviderSpecIPForwarding(t *testing.T) {
 	}
 
 	t.Run("a deep copy does not share ipForwarding", func(t *testing.T) {
-		original := &machinev1.AzureMachineProviderSpec{IPForwarding: ptr.To(machinev1.AzureIPForwardingPolicyEnabled)}
+		original := &machinev1.AzureMachineProviderSpec{IPForwarding: ptr.To(machinev1.AzureIPForwardingAllowAllAddresses)}
 
 		deepCopy := original.DeepCopy()
 		if deepCopy.IPForwarding == original.IPForwarding {
 			t.Fatal("Expected the deep copy to have its own ipForwarding pointer")
 		}
 
-		*deepCopy.IPForwarding = machinev1.AzureIPForwardingPolicyDisabled
-		if *original.IPForwarding != machinev1.AzureIPForwardingPolicyEnabled {
-			t.Errorf("Expected the original ipForwarding to stay %s, got %s", machinev1.AzureIPForwardingPolicyEnabled, *original.IPForwarding)
+		*deepCopy.IPForwarding = machinev1.AzureIPForwardingInterfaceAddressesOnly
+		if *original.IPForwarding != machinev1.AzureIPForwardingAllowAllAddresses {
+			t.Errorf("Expected the original ipForwarding to stay %s, got %s", machinev1.AzureIPForwardingAllowAllAddresses, *original.IPForwarding)
 		}
 	})
 }

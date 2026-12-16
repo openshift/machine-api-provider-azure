@@ -624,8 +624,9 @@ func (s *Reconciler) createOrUpdateNetworkInterface(ctx context.Context) error {
 	networkInterfaceSpec := &networkinterfaces.Spec{
 		Name:     nicName,
 		VnetName: s.scope.MachineConfig.Vnet,
-		// Only Enabled requests IP forwarding. Disabled, an omitted field or any other value keeps the Azure default.
-		IPForwarding: ptr.Deref(s.scope.MachineConfig.IPForwarding, "") == machinev1.AzureIPForwardingPolicyEnabled,
+		// Only AllowAllAddresses requests IP forwarding. InterfaceAddressesOnly, an omitted field or
+		// any other value keeps the Azure default.
+		IPForwarding: ptr.Deref(s.scope.MachineConfig.IPForwarding, "") == machinev1.AzureIPForwardingAllowAllAddresses,
 	}
 	if s.scope.MachineConfig.AcceleratedNetworking {
 		skuSpec := resourceskus.Spec{

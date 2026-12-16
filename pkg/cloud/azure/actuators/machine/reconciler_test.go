@@ -824,30 +824,38 @@ func TestMachineUpdateWithProvisionsngFailedNic(t *testing.T) {
 	}
 }
 
-// TestNetworkInterfaceIPForwarding tests that only ipForwarding Enabled requests IP forwarding on the network interface,
+// TestNetworkInterfaceIPForwarding tests that only ipForwarding AllowAllAddresses requests IP forwarding on the network interface,
 // both when the network interface is created and when a network interface in a failed provisioning state is
 // updated, and that a healthy network interface is not updated whatever the value is.
 func TestNetworkInterfaceIPForwarding(t *testing.T) {
 	testCases := []struct {
 		name                 string
-		ipForwarding         *machinev1.AzureIPForwardingPolicy
+		ipForwarding         *machinev1.AzureIPForwarding
 		expectedIPForwarding bool
 	}{
 		{
-			name:                 "with ipForwarding Enabled",
-			ipForwarding:         ptr.To(machinev1.AzureIPForwardingPolicyEnabled),
+			name:                 "with ipForwarding AllowAllAddresses",
+			ipForwarding:         ptr.To(machinev1.AzureIPForwardingAllowAllAddresses),
 			expectedIPForwarding: true,
 		},
 		{
-			name:         "with ipForwarding Disabled",
-			ipForwarding: ptr.To(machinev1.AzureIPForwardingPolicyDisabled),
+			name:         "with ipForwarding InterfaceAddressesOnly",
+			ipForwarding: ptr.To(machinev1.AzureIPForwardingInterfaceAddressesOnly),
 		},
 		{
 			name: "with ipForwarding omitted",
 		},
 		{
+			name:         "with the obsolete ipForwarding value Enabled",
+			ipForwarding: ptr.To(machinev1.AzureIPForwarding("Enabled")),
+		},
+		{
+			name:         "with the obsolete ipForwarding value Disabled",
+			ipForwarding: ptr.To(machinev1.AzureIPForwarding("Disabled")),
+		},
+		{
 			name:         "with an unsupported ipForwarding value",
-			ipForwarding: ptr.To(machinev1.AzureIPForwardingPolicy("Foo")),
+			ipForwarding: ptr.To(machinev1.AzureIPForwarding("Foo")),
 		},
 	}
 
