@@ -21,9 +21,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v5"
@@ -759,6 +762,12 @@ func TestStatusCodeBasedCreationErrors(t *testing.T) {
 			statusCode: 401,
 			requeable:  true,
 		},
+
+		{
+			name:       "TooManyRequests",
+			statusCode: 429,
+			requeable:  true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1065,4 +1074,381 @@ func TestInvalidConfigurationCreationErrors(t *testing.T) {
 			}
 		})
 	}
+}
+func TestActuatorThrottling(t *testing.T) {
+	infra := &configv1.Infrastructure{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: globalInfrastuctureName,
+		},
+		Status: configv1.InfrastructureStatus{
+			InfrastructureName: "test-throttling",
+			PlatformStatus: &configv1.PlatformStatus{
+				Azure: &configv1.AzurePlatformStatus{
+					CloudName: configv1.AzurePublicCloud,
+				},
+			},
+		},
+	}
+
+	makeResponseErr := func(statusCode int, retryAfter string) error {
+		header := http.Header{}
+		if retryAfter != "" {
+			header.Set("Retry-After", retryAfter)
+		}
+		return &azcore.ResponseError{
+			ErrorCode:  fmt.Sprintf("StatusCode=%d", statusCode),
+			StatusCode: statusCode,
+			RawResponse: &http.Response{
+				StatusCode: statusCode,
+				Header:     header,
+			},
+		}
+	}
+
+	testCases := []struct {
+		name                string
+		azureErr            error
+		operation           func(a *Actuator, m *machinev1.Machine, vmSvc, networkSvc, azSvc *mock_azure.MockService, azureErr error) error
+		expectRequeue       bool
+		expectRequeueIn     time.Duration
+		expectStatusWritten *bool
+	}{
+		{
+			name:     "Exists 429 with Retry-After honors header duration",
+			azureErr: makeResponseErr(http.StatusTooManyRequests, "10"),
+			operation: func(a *Actuator, m *machinev1.Machine, vmSvc, _, _ *mock_azure.MockService, azureErr error) error {
+				vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, azureErr).Times(1)
+				_, err := a.Exists(context.TODO(), m)
+				return err
+			},
+			expectRequeue:   true,
+			expectRequeueIn: 10 * time.Second,
+		},
+		{
+			name:     "Exists 429 without Retry-After falls back to default requeue",
+			azureErr: makeResponseErr(http.StatusTooManyRequests, ""),
+			operation: func(a *Actuator, m *machinev1.Machine, vmSvc, _, _ *mock_azure.MockService, azureErr error) error {
+				vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, azureErr).Times(1)
+				_, err := a.Exists(context.TODO(), m)
+				return err
+			},
+			expectRequeue:   true,
+			expectRequeueIn: defaultRequeueAfter,
+		},
+		{
+			name:     "Exists 500 returns raw error instead of RequeueAfterError",
+			azureErr: makeResponseErr(http.StatusInternalServerError, ""),
+			operation: func(a *Actuator, m *machinev1.Machine, vmSvc, _, _ *mock_azure.MockService, azureErr error) error {
+				vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, azureErr).Times(1)
+				_, err := a.Exists(context.TODO(), m)
+				return err
+			},
+			expectRequeue: false,
+		},
+		{
+			name:     "Update 429 with Retry-After honors header duration",
+			azureErr: makeResponseErr(http.StatusTooManyRequests, "7"),
+			operation: func(a *Actuator, m *machinev1.Machine, vmSvc, _, _ *mock_azure.MockService, azureErr error) error {
+				vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, azureErr).Times(1)
+				return a.Update(context.TODO(), m)
+			},
+			expectRequeue:   true,
+			expectRequeueIn: 7 * time.Second,
+		},
+		{
+			name:     "Create 429 with Retry-After requeues instead of terminal failure",
+			azureErr: makeResponseErr(http.StatusTooManyRequests, "15"),
+			operation: func(a *Actuator, m *machinev1.Machine, vmSvc, networkSvc, azSvc *mock_azure.MockService, azureErr error) error {
+				networkSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				azSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return([]string{"testzone"}, nil).Times(1)
+				vmSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(azureErr).Times(1)
+				return a.Create(context.TODO(), m)
+			},
+			expectRequeue:       true,
+			expectRequeueIn:     15 * time.Second,
+			expectStatusWritten: ptr.To(false),
+		},
+		{
+			name:     "Create post-create Update 404 requeues instead of terminal failure",
+			azureErr: makeResponseErr(http.StatusNotFound, ""),
+			operation: func(a *Actuator, m *machinev1.Machine, vmSvc, networkSvc, azSvc *mock_azure.MockService, azureErr error) error {
+				networkSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				azSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return([]string{"testzone"}, nil).Times(1)
+				vmSvc.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(nil, azureErr).Times(1)
+				return a.Create(context.TODO(), m)
+			},
+			expectRequeue:       true,
+			expectRequeueIn:     defaultRequeueAfter,
+			expectStatusWritten: ptr.To(true),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			machine, err := stubMachine()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cs := controllerfake.NewClientBuilder().
+				WithScheme(scheme.Scheme).
+				WithObjects(StubAzureCredentialsSecret(), StubAzureUserDataSecret(), infra, machine).
+				WithStatusSubresource(&machinev1.Machine{}).
+				Build()
+
+			mockCtrl := gomock.NewController(t)
+			networkSvc := mock_azure.NewMockService(mockCtrl)
+			vmSvc := mock_azure.NewMockService(mockCtrl)
+			availabilityZonesSvc := mock_azure.NewMockService(mockCtrl)
+
+			machineActuator := NewActuator(ActuatorParams{
+				CoreClient: cs,
+				ReconcilerBuilder: func(scope *actuators.MachineScope) *Reconciler {
+					return &Reconciler{
+						scope:                scope,
+						networkInterfacesSvc: networkSvc,
+						virtualMachinesSvc:   vmSvc,
+						availabilityZonesSvc: availabilityZonesSvc,
+					}
+				},
+				EventRecorder: &record.FakeRecorder{
+					Events: make(chan string, 1),
+				},
+			})
+
+			err = tc.operation(machineActuator, machine, vmSvc, networkSvc, availabilityZonesSvc, tc.azureErr)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+
+			requeueErr, ok := err.(*machineapierrors.RequeueAfterError)
+			if ok != tc.expectRequeue {
+				t.Fatalf("RequeueAfterError = %v (err=%v), want %v", ok, err, tc.expectRequeue)
+			}
+			if tc.expectRequeue && requeueErr.RequeueAfter != tc.expectRequeueIn {
+				t.Errorf("RequeueAfter = %v, want %v", requeueErr.RequeueAfter, tc.expectRequeueIn)
+			}
+			if tc.expectStatusWritten != nil {
+				updated := &machinev1.Machine{}
+				if err := cs.Get(t.Context(), controllerclient.ObjectKeyFromObject(machine), updated); err != nil {
+					t.Fatalf("failed to get updated machine: %v", err)
+				}
+				statusWritten := updated.Status.ProviderStatus != nil
+				if statusWritten != *tc.expectStatusWritten {
+					t.Errorf("ProviderStatus written = %v, want %v", statusWritten, *tc.expectStatusWritten)
+				}
+			}
+		})
+	}
+}
+
+func TestActuatorVMCache(t *testing.T) {
+	infra := &configv1.Infrastructure{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: globalInfrastuctureName,
+		},
+		Status: configv1.InfrastructureStatus{
+			InfrastructureName: "test-vm-cache",
+			PlatformStatus: &configv1.PlatformStatus{
+				Azure: &configv1.AzurePlatformStatus{
+					CloudName: configv1.AzurePublicCloud,
+				},
+			},
+		},
+	}
+
+	stubVMResponse := func(name string) armcompute.VirtualMachinesClientGetResponse {
+		return armcompute.VirtualMachinesClientGetResponse{
+			VirtualMachine: armcompute.VirtualMachine{
+				ID:   ptr.To("vm-id-" + name),
+				Name: ptr.To(name),
+				Properties: &armcompute.VirtualMachineProperties{
+					ProvisioningState: ptr.To("Succeeded"),
+					HardwareProfile: &armcompute.HardwareProfile{
+						VMSize: ptr.To(armcompute.VirtualMachineSizeTypesStandardB2Ms),
+					},
+					OSProfile: &armcompute.OSProfile{
+						ComputerName: ptr.To(name),
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("Exists caches VM for immediate Update and clears after single use", func(t *testing.T) {
+		machine, err := stubMachine()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cs := controllerfake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjects(StubAzureCredentialsSecret(), infra).
+			WithStatusSubresource(&machinev1.Machine{}).
+			Build()
+
+		m := machine.DeepCopy()
+		if err := cs.Create(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+
+		mockCtrl := gomock.NewController(t)
+		vmSvc := mock_azure.NewMockService(mockCtrl)
+
+		getCalls := 0
+		vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ azure.Spec) (interface{}, error) {
+				getCalls++
+				return stubVMResponse(m.Name), nil
+			},
+		).Times(2)
+
+		machineActuator := NewActuator(ActuatorParams{
+			CoreClient: cs,
+			ReconcilerBuilder: func(scope *actuators.MachineScope) *Reconciler {
+				return &Reconciler{
+					scope:              scope,
+					virtualMachinesSvc: vmSvc,
+				}
+			},
+			EventRecorder: &record.FakeRecorder{
+				Events: make(chan string, 10),
+			},
+		})
+
+		exists, err := machineActuator.Exists(t.Context(), m)
+		if err != nil {
+			t.Fatalf("Exists() returned unexpected error: %v", err)
+		}
+		if !exists {
+			t.Fatal("Exists() = false, want true")
+		}
+		if getCalls != 1 {
+			t.Fatalf("after Exists(), vmSvc.Get calls = %d, want 1", getCalls)
+		}
+
+		// First Update should reuse the VM cached by Exists (no second Get).
+		if err := machineActuator.Update(t.Context(), m); err != nil {
+			t.Fatalf("first Update() returned unexpected error: %v", err)
+		}
+		if getCalls != 1 {
+			t.Fatalf("after first Update(), vmSvc.Get calls = %d, want 1", getCalls)
+		}
+
+		// Second Update without a preceding Exists should fetch fresh from Azure.
+		if err := machineActuator.Update(t.Context(), m); err != nil {
+			t.Fatalf("second Update() returned unexpected error: %v", err)
+		}
+		if getCalls != 2 {
+			t.Fatalf("after second Update(), vmSvc.Get calls = %d, want 2", getCalls)
+		}
+	})
+
+	t.Run("Exists does not cache VM when machine is deleting", func(t *testing.T) {
+		machine, err := stubMachine()
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := metav1.Now()
+		machine.DeletionTimestamp = &now
+
+		cs := controllerfake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjects(StubAzureCredentialsSecret(), infra).
+			Build()
+
+		mockCtrl := gomock.NewController(t)
+		vmSvc := mock_azure.NewMockService(mockCtrl)
+		vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).Return(stubVMResponse(machine.Name), nil).Times(1)
+
+		machineActuator := NewActuator(ActuatorParams{
+			CoreClient: cs,
+			ReconcilerBuilder: func(scope *actuators.MachineScope) *Reconciler {
+				return &Reconciler{
+					scope:              scope,
+					virtualMachinesSvc: vmSvc,
+				}
+			},
+			EventRecorder: &record.FakeRecorder{
+				Events: make(chan string, 10),
+			},
+		})
+
+		exists, err := machineActuator.Exists(t.Context(), machine)
+		if err != nil {
+			t.Fatalf("Exists() returned unexpected error: %v", err)
+		}
+		if !exists {
+			t.Fatal("Exists() = false, want true")
+		}
+		if cached := machineActuator.popCachedVM(machine); cached != nil {
+			t.Errorf("expected no cached VM for deleting machine, got %+v", cached)
+		}
+	})
+
+	t.Run("Concurrent Exists and Update across machines are race-free", func(t *testing.T) {
+		const numMachines = 10
+
+		cs := controllerfake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjects(StubAzureCredentialsSecret(), infra).
+			WithStatusSubresource(&machinev1.Machine{}).
+			Build()
+
+		machines := make([]*machinev1.Machine, numMachines)
+		for i := range numMachines {
+			m, err := stubMachine()
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Name = fmt.Sprintf("azure-cache-machine-%d", i)
+			if err := cs.Create(t.Context(), m); err != nil {
+				t.Fatal(err)
+			}
+			machines[i] = m
+		}
+
+		mockCtrl := gomock.NewController(t)
+		vmSvc := mock_azure.NewMockService(mockCtrl)
+		vmSvc.EXPECT().Get(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ azure.Spec) (interface{}, error) {
+				return stubVMResponse("azure-cache-machine"), nil
+			},
+		).Times(numMachines)
+
+		machineActuator := NewActuator(ActuatorParams{
+			CoreClient: cs,
+			ReconcilerBuilder: func(scope *actuators.MachineScope) *Reconciler {
+				return &Reconciler{
+					scope:              scope,
+					virtualMachinesSvc: vmSvc,
+				}
+			},
+			EventRecorder: &record.FakeRecorder{
+				Events: make(chan string, 100),
+			},
+		})
+
+		var wg sync.WaitGroup
+		for _, m := range machines {
+			wg.Add(1)
+			go func(machine *machinev1.Machine) {
+				defer wg.Done()
+				exists, err := machineActuator.Exists(t.Context(), machine)
+				if err != nil {
+					t.Errorf("%s: Exists() failed: %v", machine.Name, err)
+					return
+				}
+				if !exists {
+					t.Errorf("%s: Exists() = false, want true", machine.Name)
+					return
+				}
+				if err := machineActuator.Update(t.Context(), machine); err != nil {
+					t.Errorf("%s: Update() failed: %v", machine.Name, err)
+				}
+			}(m)
+		}
+		wg.Wait()
+	})
 }

@@ -20,9 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	azureerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v5"
 	machinev1 "github.com/openshift/api/machine/v1beta1"
 	machineapierrors "github.com/openshift/machine-api-operator/pkg/controller/machine"
 	"github.com/openshift/machine-api-provider-azure/pkg/cloud/azure"
@@ -35,10 +37,11 @@ import (
 )
 
 const (
-	createEventAction = "Create"
-	updateEventAction = "Update"
-	deleteEventAction = "Delete"
-	noEventAction     = ""
+	createEventAction   = "Create"
+	updateEventAction   = "Update"
+	deleteEventAction   = "Delete"
+	noEventAction       = ""
+	defaultRequeueAfter = 20 * time.Second
 )
 
 //+kubebuilder:rbac:groups=azureprovider.k8s.io,resources=azuremachineproviderconfigs;azuremachineproviderstatuses,verbs=get;list;watch;create;update;patch;delete
@@ -52,6 +55,9 @@ type Actuator struct {
 	eventRecorder record.EventRecorder
 
 	reconcilerBuilder func(scope *actuators.MachineScope) *Reconciler
+
+	vmCacheMu sync.Mutex
+	vmCache   map[string]*armcompute.VirtualMachine
 }
 
 // ActuatorParams holds parameter information for Actuator.
@@ -67,6 +73,7 @@ func NewActuator(params ActuatorParams) *Actuator {
 		coreClient:        params.CoreClient,
 		eventRecorder:     params.EventRecorder,
 		reconcilerBuilder: params.ReconcilerBuilder,
+		vmCache:           make(map[string]*armcompute.VirtualMachine),
 	}
 }
 
@@ -81,6 +88,48 @@ func (a *Actuator) handleMachineError(machine *machinev1.Machine, err *machineap
 	return err
 }
 
+// requeueAfterError returns a RequeueAfterError using the Azure Retry-After header
+// when present, falling back to defaultRequeueAfter.
+func requeueAfterError(err error) *machineapierrors.RequeueAfterError {
+	if retryAfter, ok := azure.RetryAfter(err); ok {
+		return &machineapierrors.RequeueAfterError{
+			RequeueAfter: retryAfter,
+		}
+	}
+
+	return &machineapierrors.RequeueAfterError{
+		RequeueAfter: defaultRequeueAfter,
+	}
+}
+
+func vmCacheKey(machine *machinev1.Machine) string {
+	return machine.Namespace + "/" + machine.Name
+}
+
+func (a *Actuator) storeCachedVM(machine *machinev1.Machine, vm *armcompute.VirtualMachine) {
+	a.vmCacheMu.Lock()
+	defer a.vmCacheMu.Unlock()
+	if a.vmCache == nil {
+		a.vmCache = make(map[string]*armcompute.VirtualMachine)
+	}
+	a.vmCache[vmCacheKey(machine)] = vm
+}
+
+func (a *Actuator) popCachedVM(machine *machinev1.Machine) *armcompute.VirtualMachine {
+	a.vmCacheMu.Lock()
+	defer a.vmCacheMu.Unlock()
+	key := vmCacheKey(machine)
+	vm := a.vmCache[key]
+	delete(a.vmCache, key)
+	return vm
+}
+
+func (a *Actuator) deleteCachedVM(machine *machinev1.Machine) {
+	a.vmCacheMu.Lock()
+	defer a.vmCacheMu.Unlock()
+	delete(a.vmCache, vmCacheKey(machine))
+}
+
 // Create creates a machine and is invoked by the machine controller.
 func (a *Actuator) Create(ctx context.Context, machine *machinev1.Machine) error {
 	klog.Infof("Creating machine %v", machine.Name)
@@ -93,7 +142,7 @@ func (a *Actuator) Create(ctx context.Context, machine *machinev1.Machine) error
 		return a.handleMachineError(machine, machineapierrors.InvalidMachineConfiguration("failed to create machine %q scope: %v", machine.Name, err), createEventAction)
 
 	}
-
+	a.deleteCachedVM(machine)
 	err = a.reconcilerBuilder(scope).Create(ctx)
 	if err != nil {
 		// We still want to persist on failure to update MachineStatus
@@ -102,11 +151,11 @@ func (a *Actuator) Create(ctx context.Context, machine *machinev1.Machine) error
 		}
 
 		if azErr := azureerrors.IsResponseError(err); azErr != nil {
-			// Any 4xx error that isn't invalid credentials should be a terminal failure.
+			// Any 4xx error that isn't invalid credentials or throttling (429) should be a terminal failure.
 			// Invalid Credentials implies that the credentials expired between the scope creation and API calls,
 			// this may happen when CCO is refreshing credentials simultaneously.
 			// In this case we should retry as the credentials should be updated in the secret.
-			if azErr.StatusCode >= 400 && azErr.StatusCode < 500 && !azure.InvalidCredentials(err) {
+			if azErr.StatusCode >= 400 && azErr.StatusCode < 500 && !azure.InvalidCredentials(err) && !azure.IsTooManyRequests(err) {
 				return a.handleMachineError(machine, machineapierrors.InvalidMachineConfiguration("failed to reconcile machine %q: %v", machine.Name, err), createEventAction)
 			}
 		}
@@ -118,9 +167,7 @@ func (a *Actuator) Create(ctx context.Context, machine *machinev1.Machine) error
 
 		a.handleMachineError(machine, machineapierrors.CreateMachine("failed to reconcile machine %qs: %v", machine.Name, err), createEventAction)
 
-		return &machineapierrors.RequeueAfterError{
-			RequeueAfter: 20 * time.Second,
-		}
+		return requeueAfterError(err)
 	}
 
 	if err := scope.Persist(); err != nil {
@@ -144,6 +191,7 @@ func (a *Actuator) Delete(ctx context.Context, machine *machinev1.Machine) error
 		return a.handleMachineError(machine, machineapierrors.DeleteMachine("failed to create machine %q scope: %v", machine.Name, err), deleteEventAction)
 	}
 
+	a.deleteCachedVM(machine)
 	err = a.reconcilerBuilder(scope).Delete(ctx)
 	if err != nil {
 		// We still want to persist on failure to update MachineStatus
@@ -151,9 +199,7 @@ func (a *Actuator) Delete(ctx context.Context, machine *machinev1.Machine) error
 			klog.Errorf("Error storing machine info: %v", err)
 		}
 		a.handleMachineError(machine, machineapierrors.DeleteMachine("failed to delete machine %q: %v", machine.Name, err), deleteEventAction)
-		return &machineapierrors.RequeueAfterError{
-			RequeueAfter: 20 * time.Second,
-		}
+		return requeueAfterError(err)
 	}
 
 	if err := scope.Persist(); err != nil {
@@ -179,16 +225,16 @@ func (a *Actuator) Update(ctx context.Context, machine *machinev1.Machine) error
 		return a.handleMachineError(machine, machineapierrors.UpdateMachine("failed to create machine %q scope: %v", machine.Name, err), updateEventAction)
 	}
 
-	err = a.reconcilerBuilder(scope).Update(ctx)
+	reconciler := a.reconcilerBuilder(scope)
+	reconciler.vm = a.popCachedVM(machine)
+	err = reconciler.Update(ctx)
 	if err != nil {
 		// We still want to persist on failure to update MachineStatus
 		if err := scope.Persist(); err != nil {
 			klog.Errorf("Error storing machine info: %v", err)
 		}
 		a.handleMachineError(machine, machineapierrors.UpdateMachine("failed to update machine %q: %v", machine.Name, err), updateEventAction)
-		return &machineapierrors.RequeueAfterError{
-			RequeueAfter: 20 * time.Second,
-		}
+		return requeueAfterError(err)
 	}
 
 	previousResourceVersion := scope.Machine.ResourceVersion
@@ -247,10 +293,22 @@ func (a *Actuator) Exists(ctx context.Context, machine *machinev1.Machine) (bool
 		return false, fmt.Errorf("failed to create scope: %+v", err)
 	}
 
-	isExists, err := a.reconcilerBuilder(scope).Exists(ctx)
+	reconciler := a.reconcilerBuilder(scope)
+	isExists, err := reconciler.Exists(ctx)
 	if err != nil {
+		a.deleteCachedVM(machine)
 		klog.Errorf("failed to check machine %s exists: %v", machine.Name, err)
+		if azure.IsTooManyRequests(err) {
+			return false, requeueAfterError(err)
+		}
+		return isExists, err
 	}
 
-	return isExists, err
+	if isExists && machine.DeletionTimestamp.IsZero() && reconciler.vm != nil {
+		a.storeCachedVM(machine, reconciler.vm)
+	} else {
+		a.deleteCachedVM(machine)
+	}
+
+	return isExists, nil
 }
