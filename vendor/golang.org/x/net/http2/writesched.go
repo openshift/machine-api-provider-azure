@@ -113,7 +113,12 @@ func (wr FrameWriteRequest) Consume(n int32) (FrameWriteRequest, FrameWriteReque
 	}
 
 	// Might need to split after applying limits.
-	allowed := wr.stream.flow.available()
+	avail, ok := wr.stream.flow.available()
+	if !ok {
+		return empty, empty, 0
+	}
+	// Upstream uses min(n, avail); the min builtin is Go 1.21+.
+	allowed := avail
 	if n < allowed {
 		allowed = n
 	}
